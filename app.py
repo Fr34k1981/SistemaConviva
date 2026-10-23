@@ -4781,7 +4781,7 @@ def _db_connect():
         host="localhost",
         port="5436",
         user="postgres",
-        password="D3llc10s@1981!",
+        password=DB_PASSWORD,
         dbname="supabase_local"
     )
 
@@ -14789,7 +14789,7 @@ elif menu == "👨‍👩‍👧 Portal do Responsável":
             if aluno_encontrado.empty:
                 st.error("❌ Aluno não encontrado!")
             else:
-                senha_correta = "123456"
+                senha_correta = os.getenv("PORTAL_SENHA", "")
                 
                 if senha_acesso != senha_correta:
                     st.error("❌ Senha incorreta!")
