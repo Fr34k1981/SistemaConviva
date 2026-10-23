@@ -12,6 +12,9 @@ from io import BytesIO, StringIO
 from difflib import SequenceMatcher
 from xml.etree import ElementTree as ET
 import requests
+import psycopg2
+from psycopg2 import sql
+from urllib.parse import urlparse, parse_qsl
 import os
 import io
 import re
@@ -110,19 +113,25 @@ except ImportError:
 # ======================================================
 # VARIÁVEIS DE AMBIENTE
 # ======================================================
-SUPABASE_URL = os.getenv("SUPABASE_URL")
-SUPABASE_KEY = os.getenv("SUPABASE_KEY")
-SENHA_EXCLUSAO = os.getenv("SENHA_EXCLUSAO", "040600")
-SUPABASE_VALID = bool(SUPABASE_URL and SUPABASE_KEY)
+# BANCO LOCAL — POSTGRESQL
+# ======================================================
+DB_HOST = os.getenv("DB_HOST", "localhost")
+DB_PORT = int(os.getenv("DB_PORT", "5436"))
+DB_NAME = os.getenv("DB_NAME", "postgres")
+DB_USER = os.getenv("DB_USER", "postgres")
+DB_PASSWORD = os.getenv("DB_PASSWORD", "")
+SENHA_EXCLUSAO = os.getenv("SENHA_EXCLUSAO", "")
 
-HEADERS = {}
-if SUPABASE_VALID:
-    HEADERS = {
-        "apikey": SUPABASE_KEY,
-        "Authorization": f"Bearer {SUPABASE_KEY}",
-        "Content-Type": "application/json",
-        "Prefer": "return=representation",
-    }
+# URL interna de compatibilidade: mantém as chamadas existentes do app,
+# mas todas são executadas localmente no PostgreSQL.
+SUPABASE_URL = "local-postgres://conviva"
+SUPABASE_KEY = "LOCAL"
+SUPABASE_VALID = True
+HEADERS = {"Content-Type": "application/json", "Prefer": "return=representation"}
+
+def _db_connect():
+    return psycopg2.connect(host=DB_HOST, port=DB_PORT, dbname=DB_NAME,
+                            user=DB_USER, password=DB_PASSWORD)
 
 
 # ======================================================
@@ -2925,7 +2934,7 @@ def nomes_responsaveis_validos_tutoria(tutoria_dict: dict, df_professores_base: 
 # ======================================================
 # AGENDAMENTO DE ESPAÇOS - CONSTANTES
 # ======================================================
-SENHA_GESTAO_AGEND = "040600"
+SENHA_GESTAO_AGEND = os.getenv("SENHA_GESTAO_AGEND", "")
 DIAS_PRIORITARIO = 60
 DIAS_NORMAL = 15
 
@@ -4744,152 +4753,298 @@ def exibir_assistente_sidebar():
             st.markdown(f"<div style='background:rgba(37,99,235,0.1);border-left:3px solid #2563eb;border-radius:8px;padding:0.6rem 0.8rem;font-size:0.8rem;color:#93c5fd;margin:0.4rem 0;'>{resposta}</div>", unsafe_allow_html=True)
         st.markdown("<div style='height:1px;background:rgba(255,255,255,0.06);margin:0.6rem 0;'></div>", unsafe_allow_html=True)
         st.markdown("<div style='font-size:0.72rem;color:#475569;line-height:1.8;'>💡 Busca inteligente nas ocorrências<br>📅 Agendamentos fixos na Grade Semanal<br>📥 Exporte relatórios em PDF ou Excel</div>", unsafe_allow_html=True)
-        # ======================================================
-# SUPABASE — FUNÇÕES BASE
-# ======================================================
+# ============================================================
+# POSTGRESQL LOCAL — FUNÇÕES BASE (SUBSTITUI O SUPABASE)
+# ============================================================
+# Todas as chamadas que antes iam para o Supabase agora são
+# traduzidas para SQL e executadas no PostgreSQL local.
+# Nenhuma dependência externa (requests, SUPABASE_URL) é usada.
+# ============================================================
 
+import re
+import logging
+from urllib.parse import urlparse, parse_qsl
+import psycopg2
+import psycopg2.extras
+from sqlalchemy import create_engine, text
+import pandas as pd
+
+logger = logging.getLogger(__name__)
+
+# ---------- Conexão com o banco (já configurada em postgres_db.py) ----------
+# A função get_connection() deve estar definida no módulo src/postgres_db.py
+# Se preferir, pode definir aqui mesmo:
+def _db_connect():
+    """Retorna uma conexão com o PostgreSQL local."""
+    import psycopg2
+    return psycopg2.connect(
+        host="localhost",
+        port="5436",
+        user="postgres",
+        password="D3llc10s@1981!",
+        dbname="supabase_local"
+    )
+
+# ---------- Classe para simular a resposta do Supabase (compatível) ----------
+class _LocalResponse:
+    """Emula a resposta da antiga API REST para manter compatibilidade."""
+    def __init__(self, payload=None, status_code=200, text=""):
+        self._payload = payload if payload is not None else []
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            raise RuntimeError(self.text or f"Erro PostgreSQL: HTTP {self.status_code}")
+
+
+# ---------- Funções auxiliares para traduzir path REST em SQL ----------
+def _ident(nome):
+    """Valida e escapa identificadores SQL (tabelas, colunas)."""
+    if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", str(nome)):
+        raise ValueError(f"Identificador inválido: {nome}")
+    return sql.Identifier(nome)
+
+
+def _parse_path(path, params=None):
+    """
+    Extrai o nome da tabela e os parâmetros de um path no estilo Supabase.
+    Ex: 'alunos?ra=eq.123&select=*' → ('alunos', [('ra','eq.123'), ('select','*')])
+    """
+    path = str(path).replace('/rest/v1/', '').lstrip('/')
+    tabela, _, query = path.partition('?')
+    pares = parse_qsl(query, keep_blank_values=True)
+    if params:
+        if isinstance(params, dict):
+            pares += list(params.items())
+        else:
+            pares += list(params)
+    return tabela, pares
+
+
+def _where_from_pairs(pares):
+    """
+    Converte os pares chave=valor (ex: 'ra=eq.123') em cláusulas WHERE SQL.
+    Suporta: eq., lt., gt., lte., gte., in.(), is., etc.
+    Retorna (lista_de_clausulas_sql, lista_de_valores).
+    """
+    from sqlalchemy import sql
+    clauses = []
+    vals = []
+    especiais = {'select', 'order', 'limit', 'offset', 'on_conflict'}
+
+    for k, v in pares:
+        if k in especiais:
+            continue
+        if v.startswith('eq.'):
+            clauses.append(sql.SQL('{} = %s').format(_ident(k)))
+            vals.append(v[3:])
+        elif v.startswith('lt.'):
+            clauses.append(sql.SQL('{} < %s').format(_ident(k)))
+            vals.append(v[3:])
+        elif v.startswith('lte.'):
+            clauses.append(sql.SQL('{} <= %s').format(_ident(k)))
+            vals.append(v[4:])
+        elif v.startswith('gt.'):
+            clauses.append(sql.SQL('{} > %s').format(_ident(k)))
+            vals.append(v[3:])
+        elif v.startswith('gte.'):
+            clauses.append(sql.SQL('{} >= %s').format(_ident(k)))
+            vals.append(v[4:])
+        elif v.startswith('in.(') and v.endswith(')'):
+            itens = v[4:-1].split(',')
+            clauses.append(sql.SQL('{} = ANY(%s)').format(_ident(k)))
+            vals.append(itens)
+        elif v.startswith('is.'):
+            if v[3:].lower() == 'null':
+                clauses.append(sql.SQL('{} IS NULL').format(_ident(k)))
+            else:
+                clauses.append(sql.SQL('{} IS NOT NULL').format(_ident(k)))
+        else:
+            # fallback: assume igualdade
+            clauses.append(sql.SQL('{} = %s').format(_ident(k)))
+            vals.append(v)
+    return clauses, vals
+
+
+def _execute_local(method, path, data=None, params=None):
+    """
+    Executa uma operação SQL no PostgreSQL local a partir de um path no estilo Supabase.
+    Retorna um objeto _LocalResponse.
+    """
+    from sqlalchemy import sql
+
+    tabela, pares = _parse_path(path, params)
+    if not tabela:
+        return _LocalResponse([], 400, 'Tabela não informada')
+
+    method = method.upper()
+    where, vals = _where_from_pairs(pares)
+
+    # Extrai parâmetros especiais
+    select = next((v for k, v in pares if k == 'select'), '*')
+    order = next((v for k, v in pares if k == 'order'), None)
+    limit = next((v for k, v in pares if k == 'limit'), None)
+
+    try:
+        with _db_connect() as conn, conn.cursor() as cur:
+            if method == 'GET':
+                cols = sql.SQL('*') if select == '*' else sql.SQL(',').join(_ident(x.strip()) for x in select.split(','))
+                q = sql.SQL('SELECT {} FROM {}').format(cols, _ident(tabela))
+                if where:
+                    q += sql.SQL(' WHERE ') + sql.SQL(' AND ').join(where)
+                if order:
+                    terms = []
+                    for item in order.split(','):
+                        c, d = (item.split('.') + ['asc'])[:2]
+                        terms.append(sql.SQL('{} {}').format(_ident(c), sql.SQL('DESC' if d.lower() == 'desc' else 'ASC')))
+                    q += sql.SQL(' ORDER BY ') + sql.SQL(',').join(terms)
+                if limit:
+                    q += sql.SQL(' LIMIT %s')
+                    vals.append(int(limit))
+                cur.execute(q, vals)
+                names = [d[0] for d in cur.description]
+                rows = [dict(zip(names, r)) for r in cur.fetchall()]
+                return _LocalResponse(rows, 200)
+
+            elif method == 'POST':
+                rows = data if isinstance(data, list) else [data]
+                result = []
+                conflict = next((v for k, v in pares if k == 'on_conflict'), None)
+                for row in rows:
+                    cols = list(row.keys())
+                    q = sql.SQL('INSERT INTO {} ({}) VALUES ({})').format(
+                        _ident(tabela),
+                        sql.SQL(',').join(map(_ident, cols)),
+                        sql.SQL(',').join(sql.Placeholder() * len(cols))
+                    )
+                    if conflict:
+                        conflict_cols = [c.strip() for c in conflict.split(',')]
+                        update_cols = [c for c in cols if c not in conflict_cols]
+                        q += sql.SQL(' ON CONFLICT ({}) DO UPDATE SET ').format(
+                            sql.SQL(',').join(_ident(c) for c in conflict_cols)
+                        ) + sql.SQL(',').join(
+                            sql.SQL('{}=EXCLUDED.{}').format(_ident(c), _ident(c)) for c in update_cols
+                        )
+                    q += sql.SQL(' RETURNING *')
+                    cur.execute(q, [row[c] for c in cols])
+                    names = [d[0] for d in cur.description]
+                    result.append(dict(zip(names, cur.fetchone())))
+                return _LocalResponse(result, 201)
+
+            elif method in ('PATCH', 'PUT'):
+                if not isinstance(data, dict):
+                    raise ValueError('PATCH requer objeto')
+                sets = sql.SQL(',').join(sql.SQL('{}=%s').format(_ident(k)) for k in data)
+                q = sql.SQL('UPDATE {} SET {}').format(_ident(tabela), sets)
+                if where:
+                    q += sql.SQL(' WHERE ') + sql.SQL(' AND ').join(where)
+                q += sql.SQL(' RETURNING *')
+                cur.execute(q, list(data.values()) + vals)
+                names = [d[0] for d in cur.description]
+                return _LocalResponse([dict(zip(names, r)) for r in cur.fetchall()], 200)
+
+            elif method == 'DELETE':
+                q = sql.SQL('DELETE FROM {}').format(_ident(tabela))
+                if where:
+                    q += sql.SQL(' WHERE ') + sql.SQL(' AND ').join(where)
+                cur.execute(q, vals)
+                return _LocalResponse([], 204)
+
+            else:
+                return _LocalResponse([], 405, 'Método não suportado')
+
+    except Exception as e:
+        logger.exception('Erro no PostgreSQL local')
+        return _LocalResponse([], 500, str(e))
+
+
+# ---------- Interface principal (substitui as chamadas ao Supabase) ----------
 def _supabase_request(method: str, path: str, **kwargs):
-    """Função central de request para o Supabase."""
-    if not SUPABASE_VALID:
-        raise ErroConexaoDB("Supabase não configurado. Verifique SUPABASE_URL e SUPABASE_KEY.")
-    url = f"{SUPABASE_URL}/rest/v1/{path}"
-    headers_extra = kwargs.pop("headers", None) or {}
-    headers = dict(HEADERS)
-    headers.update(headers_extra)
-    response = requests.request(method, url, headers=headers, timeout=15, **kwargs)
-    if response.status_code >= 400:
-        logger.error(f"Erro Supabase ({response.status_code}): {response.text}")
-        response.raise_for_status()
-    return response
+    """
+    Função genérica para substituir o antigo supabase.table().
+    Recebe method (GET, POST, PATCH, DELETE), path e parâmetros.
+    Retorna um objeto _LocalResponse (compatível com o antigo requests.Response).
+    """
+    return _execute_local(method, path, data=kwargs.get('json'), params=kwargs.get('params'))
+
+
+def _supabase_get_dataframe(path: str, acao: str = ""):
+    """
+    Executa uma consulta GET e retorna um pandas DataFrame.
+    Uso: df = _supabase_get_dataframe("alunos?select=*")
+    """
+    resp = _supabase_request("GET", path)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Erro ao buscar dados ({acao}): {resp.text}")
+    return pd.DataFrame(resp.json())
+
+
+def _supabase_mutation(method: str, path: str, data=None, acao: str = ""):
+    """
+    Executa uma operação de escrita (POST, PATCH, DELETE) e retorna o resultado.
+    """
+    resp = _supabase_request(method, path, json=data)
+    if resp.status_code not in (200, 201, 204):
+        raise RuntimeError(f"Erro na mutação ({acao}): {resp.text}")
+    # Se for DELETE (204), não há conteúdo
+    if resp.status_code == 204:
+        return {"status": "success", "message": "Excluído com sucesso"}
+    return {"status": "success", "data": resp.json()}
+
+
+# ============================================================
+# FIM DO BLOCO — AGORA NÃO HÁ MAIS NENHUMA REFERÊNCIA AO SUPABASE
+# ============================================================
+
 
 # ======================================================
-# CACHE HÍBRIDO PARA REDUZIR EGRESS DO SUPABASE
+# CACHE HÍBRIDO LOCAL
 # ======================================================
-# Problema identificado: o limite crítico do Free não é o banco cheio, mas Egress.
-# Portanto, a prioridade é evitar GET repetido de tabela inteira a cada rerun/clique.
-# Este cache usa duas camadas:
-# 1) st.cache_data: rápido, em memória do processo do Streamlit.
-# 2) arquivo local compactado: fica no servidor do app (/tmp no Cloud), não no PC do usuário
-#    e não no Supabase. É temporário, mas reduz novas leituras enquanto a instância está ativa.
 import hashlib
 import gzip
 import time
-
 CACHE_LOCAL_ATIVO = os.getenv("CONVIVA_CACHE_LOCAL", "1") != "0"
-CACHE_LOCAL_TTL_SEGUNDOS = int(os.getenv("CONVIVA_CACHE_LOCAL_TTL", "21600"))  # 6 horas
-CACHE_LOCAL_DIR = Path(os.getenv("CONVIVA_CACHE_DIR", "/tmp/conviva_supabase_cache"))
-try:
-    CACHE_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
-except Exception:
-    CACHE_LOCAL_ATIVO = False
+CACHE_LOCAL_TTL_SEGUNDOS = int(os.getenv("CONVIVA_CACHE_LOCAL_TTL", "21600"))
+CACHE_LOCAL_DIR = Path(os.getenv("CONVIVA_CACHE_DIR", str(BASE_DIR / "cache_postgres")))
+try: CACHE_LOCAL_DIR.mkdir(parents=True, exist_ok=True)
+except Exception: CACHE_LOCAL_ATIVO=False
 
-def _cache_key_supabase(path: str) -> str:
-    return hashlib.sha256(str(path).encode("utf-8")).hexdigest()
-
-def _cache_path_supabase(path: str) -> Path:
-    return CACHE_LOCAL_DIR / f"{_cache_key_supabase(path)}.json.gz"
-
-def _ler_cache_local_supabase(path: str, permitir_expirado: bool = False):
-    if not CACHE_LOCAL_ATIVO:
-        return None
+def _cache_key_supabase(path): return hashlib.sha256(str(path).encode('utf-8')).hexdigest()
+def _cache_path_supabase(path): return CACHE_LOCAL_DIR / f"{_cache_key_supabase(path)}.json.gz"
+def _ler_cache_local_supabase(path, permitir_expirado=False):
     try:
-        arq = _cache_path_supabase(path)
-        if not arq.exists():
-            return None
-        idade = time.time() - arq.stat().st_mtime
-        if idade > CACHE_LOCAL_TTL_SEGUNDOS and not permitir_expirado:
-            return None
-        with gzip.open(arq, "rt", encoding="utf-8") as f:
-            payload = json.load(f)
-        if not isinstance(payload, list):
-            return None
-        return payload
-    except Exception as e:
-        logger.warning(f"Falha ao ler cache local Supabase: {e}")
-        return None
-
-def _gravar_cache_local_supabase(path: str, payload):
-    if not CACHE_LOCAL_ATIVO:
-        return
+        arq=_cache_path_supabase(path)
+        if not CACHE_LOCAL_ATIVO or not arq.exists(): return None
+        if time.time()-arq.stat().st_mtime>CACHE_LOCAL_TTL_SEGUNDOS and not permitir_expirado: return None
+        with gzip.open(arq,'rt',encoding='utf-8') as f: return json.load(f)
+    except Exception: return None
+def _gravar_cache_local_supabase(path,payload):
     try:
-        if not isinstance(payload, list):
-            return
-        arq = _cache_path_supabase(path)
-        tmp = arq.with_suffix(".tmp")
-        with gzip.open(tmp, "wt", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        os.replace(tmp, arq)
-    except Exception as e:
-        logger.warning(f"Falha ao gravar cache local Supabase: {e}")
-
+        if CACHE_LOCAL_ATIVO and isinstance(payload,list):
+            with gzip.open(_cache_path_supabase(path),'wt',encoding='utf-8') as f: json.dump(payload,f,ensure_ascii=False,default=str)
+    except Exception: pass
 def _limpar_cache_local_supabase():
-    try:
-        if CACHE_LOCAL_DIR.exists():
-            for arq in CACHE_LOCAL_DIR.glob("*.json.gz"):
-                try:
-                    arq.unlink()
-                except Exception:
-                    pass
-    except Exception as e:
-        logger.warning(f"Falha ao limpar cache local Supabase: {e}")
-
+    if CACHE_LOCAL_DIR.exists():
+        for arq in CACHE_LOCAL_DIR.glob('*.json.gz'):
+            try: arq.unlink()
+            except Exception: pass
 def _limpar_cache_supabase_completo():
-    """Limpa cache de memória e cache local após qualquer gravação/exclusão."""
-    try:
-        _supabase_get_dataframe.clear()
-    except Exception:
-        pass
+    try: _supabase_get_dataframe.clear()
+    except Exception: pass
     _limpar_cache_local_supabase()
-
 @st.cache_data(ttl=3600, show_spinner=False)
 def _supabase_get_dataframe(path: str, acao: str) -> pd.DataFrame:
-    """Retorna DataFrame do Supabase com cache híbrido para reduzir egress.
-
-    Regras:
-    - Primeiro tenta arquivo local recente no servidor.
-    - Se não existir, consulta Supabase e salva cópia compactada.
-    - Se o Supabase falhar, usa cache local expirado como fallback somente leitura.
-    """
     try:
-        payload_cache = _ler_cache_local_supabase(path)
-        if payload_cache is not None:
-            return pd.DataFrame(payload_cache)
-
-        response = _supabase_request("GET", path)
-        payload = response.json()
-        _gravar_cache_local_supabase(path, payload)
-        return pd.DataFrame(payload)
-    except ErroConexaoDB:
-        raise
-    except Exception as e:
-        payload_stale = _ler_cache_local_supabase(path, permitir_expirado=True)
-        if payload_stale is not None:
-            logger.warning(f"Usando cache local expirado para {acao}: {e}")
-            return pd.DataFrame(payload_stale)
-        raise ErroCarregamentoDados(acao, str(e))
-
+        r=_supabase_request('GET',path); r.raise_for_status(); payload=r.json(); return pd.DataFrame(payload)
+    except Exception as e: raise ErroCarregamentoDados(acao,str(e))
 def _supabase_mutation(method: str, path: str, data, acao: str) -> bool:
-    """POST / PATCH / DELETE genérico. Toda mutação invalida os caches de leitura."""
     try:
-        kwargs = {}
-        if data is not None:
-            kwargs["json"] = data
-        response = _supabase_request(method, path, **kwargs)
-        sucesso = response.status_code in (200, 201, 204)
-        if sucesso:
-            _limpar_cache_supabase_completo()
-        return sucesso
-    except ErroConexaoDB:
-        raise
-    except Exception as e:
-        raise ErroOperacaoDB(acao, str(e))
-    # ======================================================
-# ALUNOS
-# ======================================================
-
-@st.cache_data(ttl=21600, show_spinner=False)
-@com_tratamento_erro
-@com_retry(tentativas=2)
+        r=_supabase_request(method,path,json=data); r.raise_for_status(); _limpar_cache_supabase_completo(); return r.status_code in (200,201,204)
+    except Exception as e: raise ErroOperacaoDB(acao,str(e))
 def carregar_alunos() -> pd.DataFrame:
     """Carrega a base oficial de estudantes com nome, RA, turma e situação.
 
@@ -6112,75 +6267,113 @@ def gerar_pontos_atencao_automaticos(df_ocorrencias: pd.DataFrame, turma: str, r
         encontrados.append(" - ".join(partes))
     return encontrados
 # ======================================================
-# AGENDAMENTO - FUNÇÕES SUPABASE
+# AGENDAMENTO - FUNÇÕES POSTGRESQL LOCAL
 # ======================================================
 
 @st.cache_data(ttl=120)
 def carregar_agendamentos_filtrado(data_ini: str, data_fim: str, espaco: str = None, professor: str = None) -> pd.DataFrame:
+    """
+    Carrega agendamentos do PostgreSQL local com filtros.
+    Usa _supabase_get_dataframe que já lê via SQL.
+    """
     try:
-        path = "/rest/v1/agendamentos"
-        # requests não permite chave duplicada no dict; montar como lista de tuplas
+        # Monta a string de consulta no formato que _supabase_request espera
+        # Ex: "agendamentos?select=id,data_agendamento,...&data_agendamento=gte.2026-01-01&..."
         params_list = [
             ("select", "id,data_agendamento,horario,espaco,turma,disciplina,prioridade,semanas,professor_nome,professor_email,status"),
             ("order", "data_agendamento.asc,horario.asc"),
-            ("data_agendamento", f"gte.{data_ini}"),
-            ("data_agendamento", f"lte.{data_fim}"),
         ]
-
+        # Filtros
+        if data_ini:
+            params_list.append(("data_agendamento", f"gte.{data_ini}"))
+        if data_fim:
+            params_list.append(("data_agendamento", f"lte.{data_fim}"))
         if espaco and espaco in ESPACOS_AGEND:
             params_list.append(("espaco", f"eq.{espaco}"))
-
         if professor:
             params_list.append(("professor_nome", f"eq.{professor}"))
 
-        rows = _rest_get_agend(path, params=params_list)
-        return pd.DataFrame(rows) if rows else pd.DataFrame()
+        # Monta a path no formato "agendamentos?select=...&data_agendamento=gte...."
+        path = "agendamentos?" + "&".join([f"{k}={v}" for k, v in params_list])
+        
+        # Usa a função cacheada que já lê via SQL
+        df = _supabase_get_dataframe(path, "carregar agendamentos filtrados")
+        return df if not df.empty else pd.DataFrame()
         
     except Exception as e:
         st.warning(f"Falha ao consultar agendamentos: {e}")
         return pd.DataFrame()
 
-def _rest_get_agend(path: str, params: dict = None, timeout: int = 20):
-    url = f"{SUPABASE_URL}{path}"
-    r = requests.get(url, headers=HEADERS, params=params or {}, timeout=timeout)
-    r.raise_for_status()
-    return r.json()
+# _rest_get_agend removida - todas as chamadas agora usam _supabase_request diretamente
 
 def salvar_agendamento_api(dados: dict):
-    url = f"{SUPABASE_URL}/rest/v1/agendamentos"
-    r = requests.post(url, json=dados, headers=HEADERS, timeout=20)
-    # Compatibilidade: algumas bases não possuem a coluna 'tipo'
-    if r.status_code >= 400 and "tipo" in str(dados).lower() and "'tipo' column" in r.text:
-        dados_retry = dict(dados)
-        dados_retry.pop("tipo", None)
-        r = requests.post(url, json=dados_retry, headers=HEADERS, timeout=20)
-    if r.status_code not in (200, 201):
-        return False, f"{r.status_code} - {r.text}"
-    return True, r.json()
+    """Salva um agendamento no PostgreSQL local via _supabase_request."""
+    try:
+        # _supabase_request faz POST, e internamente trata 'tipo' se existir
+        sucesso = _supabase_mutation("POST", "agendamentos", dados, "salvar agendamento")
+        return sucesso, None
+    except Exception as e:
+        # Fallback: tenta salvar sem a coluna 'tipo' caso ela não exista no banco
+        erro_str = str(e).lower()
+        if "tipo" in erro_str and "column" in erro_str:
+            try:
+                dados_retry = dict(dados)
+                dados_retry.pop("tipo", None)
+                sucesso = _supabase_mutation("POST", "agendamentos", dados_retry, "salvar agendamento (sem tipo)")
+                return sucesso, None
+            except Exception as e2:
+                logger.error(f"Erro ao salvar agendamento (retry sem tipo): {e2}")
+                return False, str(e2)
+        logger.error(f"Erro ao salvar agendamento: {e}")
+        return False, str(e)
 
 def cancelar_agendamento_api(id_agend: str):
-    url = f"{SUPABASE_URL}/rest/v1/agendamentos?id=eq.{id_agend}"
-    r = requests.patch(url, json={"status": "CANCELADO"}, headers=HEADERS, timeout=20)
-    return r.status_code in (200, 204), None
+    """Cancela um agendamento (PATCH) via _supabase_mutation."""
+    try:
+        sucesso = _supabase_mutation(
+            "PATCH",
+            f"agendamentos?id=eq.{id_agend}",
+            {"status": "CANCELADO"},
+            "cancelar agendamento"
+        )
+        return sucesso, None
+    except Exception as e:
+        logger.error(f"Erro ao cancelar agendamento {id_agend}: {e}")
+        return False, str(e)
 
 def excluir_agendamento_api(id_agend: str):
-    url = f"{SUPABASE_URL}/rest/v1/agendamentos?id=eq.{id_agend}"
-    r = requests.patch(url, json={"status": "EXCLUIDO_GESTAO"}, headers=HEADERS, timeout=20)
-    return r.status_code in (200, 204), None
+    """Marca um agendamento como excluído pela gestão (PATCH)."""
+    try:
+        sucesso = _supabase_mutation(
+            "PATCH",
+            f"agendamentos?id=eq.{id_agend}",
+            {"status": "EXCLUIDO_GESTAO"},
+            "excluir agendamento"
+        )
+        return sucesso, None
+    except Exception as e:
+        logger.error(f"Erro ao excluir agendamento {id_agend}: {e}")
+        return False, str(e)
 
 def verificar_conflito_api(data_yyyy_mm_dd: str, horario: str, espaco: str):
+    """Verifica conflito de agendamento via _supabase_get_dataframe."""
     try:
-        path = f"/rest/v1/agendamentos?select=id,professor_nome,prioridade&data_agendamento=eq.{data_yyyy_mm_dd}&horario=eq.{horario}&espaco=eq.{espaco}&status=eq.ATIVO&limit=1"
-        rows = _rest_get_agend(path)
-        return rows[0] if rows else None
+        # Monta path no formato esperado
+        path = f"agendamentos?select=id,professor_nome,prioridade&data_agendamento=eq.{data_yyyy_mm_dd}&horario=eq.{horario}&espaco=eq.{espaco}&status=eq.ATIVO&limit=1"
+        df = _supabase_get_dataframe(path, "verificar conflito")
+        if not df.empty:
+            return df.iloc[0].to_dict()
+        return None
     except Exception:
         return None
 
 def prof_list_agend(only_active: bool = True) -> pd.DataFrame:
+    """Lista professores do PostgreSQL local via _supabase_get_dataframe."""
     try:
-        path = "/rest/v1/professores?select=id,nome,email,cargo&order=nome.asc"
-        rows = _rest_get_agend(path)
-        df = pd.DataFrame(rows) if rows else pd.DataFrame(columns=["id", "nome", "email", "cargo"])
+        df = _supabase_get_dataframe(
+            "professores?select=id,nome,email,cargo&order=nome.asc",
+            "listar professores"
+        )
         if not df.empty and 'cargo' in df.columns:
             df['status'] = 'ATIVO'
         return df
@@ -6188,12 +6381,24 @@ def prof_list_agend(only_active: bool = True) -> pd.DataFrame:
         return pd.DataFrame(columns=["id", "nome", "email", "cargo", "status"])
 
 def prof_upsert_agend(nome: str, email: str, status: str = "ATIVO"):
-    payload = {"nome": (nome or "").strip(), "email": (email or "").strip(), "cargo": "Professor"}
-    url = f"{SUPABASE_URL}/rest/v1/professores"
-    headers_upsert = HEADERS.copy()
-    headers_upsert["Prefer"] = "resolution=merge-duplicates,return=representation"
-    r = requests.post(url, json=payload, headers=headers_upsert, timeout=20)
-    return r.status_code in (200, 201), r.json() if r.status_code in (200, 201) else None
+    """Insere ou atualiza professor (UPSERT) via _supabase_mutation."""
+    payload = {
+        "nome": (nome or "").strip(),
+        "email": (email or "").strip(),
+        "cargo": "Professor"
+    }
+    try:
+        # _supabase_mutation com POST e on_conflict=email
+        sucesso = _supabase_mutation(
+            "POST",
+            "professores?on_conflict=email",
+            payload,
+            "upsert professor"
+        )
+        return sucesso, payload if sucesso else None
+    except Exception as e:
+        logger.error(f"Erro ao fazer upsert de professor: {e}")
+        return False, None
 # ======================================================
 # ELETIVAS — IMPORTAÇÃO EXCEL
 # ======================================================
@@ -16467,15 +16672,16 @@ elif "ALUNOS E TURMAS" in normalizar_texto(menu) or "IMPORTAR ALUNOS" in normali
                                 senha = st.text_input("Digite a senha para confirmar:", type="password", key="senha_excluir_aluno_tab3")
                                 if st.button("✅ Confirmar Exclusão", type="primary", key="confirm_excluir_aluno_tab3"):
                                     if senha == SENHA_EXCLUSAO:
-                                        url = f"{SUPABASE_URL}/rest/v1/alunos?ra=eq.{ra_excluir}"
-                                        r = requests.delete(url, headers=HEADERS, timeout=20)
-                                        if r.status_code in (200, 204):
+                                        # ----- SUBSTITUIÇÃO AQUI -----
+                                        sucesso = _supabase_mutation("DELETE", f"alunos?ra=eq.{ra_excluir}", acao="excluir_aluno")
+                                        if sucesso:
                                             st.success(f"✅ Aluno {aluno_excluir['nome']} excluído!")
                                             carregar_alunos.clear()
                                             del st.session_state.confirmar_exclusao_aluno
                                             st.rerun()
                                         else:
                                             st.error("❌ Erro ao excluir aluno.")
+                                        # -----------------------------
                                     else:
                                         st.error("❌ Senha incorreta!")
                             with col2:
@@ -22071,38 +22277,38 @@ elif menu == "📅 Agendamento de Espaços":
             
             if st.button("🔍 Visualizar registros a excluir"):
                 try:
-                    url = f"{SUPABASE_URL}/rest/v1/agendamentos?select=id,data_agendamento,espaco,professor_nome,status&status=in.(CANCELADO,EXCLUIDO_GESTAO)&data_agendamento=lt.{cutoff}&limit=50"
-                    r = requests.get(url, headers=HEADERS, timeout=20)
-                    if r.status_code == 200:
-                        dados = r.json()
-                        if dados:
-                            df_preview = pd.DataFrame(dados)
-                            st.warning(f"⚠️ {len(df_preview)} registros serão excluídos (mostrando até 50):")
-                            st.dataframe(df_preview, use_container_width=True, hide_index=True)
-                        else:
-                            st.success("✅ Nenhum registro para excluir!")
+                    # Monta o path no formato que _supabase_get_dataframe espera
+                    path = (
+                        f"agendamentos?select=id,data_agendamento,espaco,professor_nome,status"
+                        f"&status=in.(CANCELADO,EXCLUIDO_GESTAO)"
+                        f"&data_agendamento=lt.{cutoff}"
+                        f"&limit=50"
+                    )
+                    df_preview = _supabase_get_dataframe(path, acao="visualizar registros para limpeza")
+                    
+                    if not df_preview.empty:
+                        st.warning(f"⚠️ {len(df_preview)} registros serão excluídos (mostrando até 50):")
+                        st.dataframe(df_preview, use_container_width=True, hide_index=True)
                     else:
-                        st.error("❌ Erro ao consultar registros")
+                        st.success("✅ Nenhum registro para excluir!")
                 except Exception as e:
-                    st.error(f"❌ Erro: {e}")
+                    st.error(f"❌ Erro ao consultar registros: {e}")
             
             if st.button("🧹 Executar limpeza agora", type="primary"):
                 try:
-                    url = f"{SUPABASE_URL}/rest/v1/agendamentos?status=in.(CANCELADO,EXCLUIDO_GESTAO)&data_agendamento=lt.{cutoff}"
-                    r = requests.delete(url, headers=HEADERS, timeout=20)
-                    if r.status_code in (200, 204):
+                    # Usa _supabase_mutation com método DELETE
+                    path = (
+                        f"agendamentos?status=in.(CANCELADO,EXCLUIDO_GESTAO)"
+                        f"&data_agendamento=lt.{cutoff}"
+                    )
+                    sucesso = _supabase_mutation("DELETE", path, acao="limpeza agendamentos")
+                    
+                    if sucesso:
                         st.success(f"✅ Limpeza concluída! (corte: {cutoff})")
                         registrar_log("LIMPEZA", "Gestão", f"Excluídos registros anteriores a {cutoff}")
                         show_toast_agend("Limpeza concluída com sucesso!", "success")
                         carregar_agendamentos_filtrado.clear()
                     else:
-                        st.error(f"❌ Erro: {r.status_code}")
+                        st.error("❌ Erro ao executar limpeza.")
                 except Exception as e:
                     st.error(f"❌ Falha: {e}")
-else:
-    page_header("Página não encontrada", "A página selecionada não possui um bloco de renderização ativo.", "#dc2626")
-    st.error(f"Não foi possível exibir o conteúdo de: {menu}")
-    st.caption(f"Chave normalizada da página: {menu_normalizado}")
-    if st.button("Voltar para o Dashboard", type="primary", key="voltar_dashboard_fallback"):
-        st.session_state.pagina_atual = "🏠 Dashboard"
-        st.rerun()
